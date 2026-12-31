@@ -2,14 +2,12 @@
 路径解析测试。
 """
 
-from pathlib import Path
-
 from ctrip_crawler.paths import OUTPUT_DIR, resolve_output_path
 
 
-def test_absolute_path_is_returned_as_is():
-    target = str(Path("C:/tmp/data.xlsx"))
-    assert resolve_output_path(target) == Path(target)
+def test_absolute_path_is_returned_as_is(tmp_path):
+    target = tmp_path / "data.xlsx"
+    assert resolve_output_path(str(target)) == target
 
 
 def test_relative_path_resolves_under_output_dir():

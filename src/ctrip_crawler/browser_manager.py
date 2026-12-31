@@ -4,8 +4,10 @@
 
 import logging
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -20,19 +22,44 @@ PROBE_TIMEOUT = 1
 
 
 def find_browser_executable() -> str | None:
-    """探测 Windows 系统本地 Chrome 或 Edge 路径"""
-    candidates = [
-        # Google Chrome
-        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
-        # Microsoft Edge
-        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return path
+    """探测系统本地 Chrome / Chromium / Edge 可执行文件路径（支持 Windows / macOS / Linux）。"""
+    if sys.platform == "win32":
+        candidates = [
+            # Google Chrome
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+            # Microsoft Edge
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+
+    # PATH 回退（主要覆盖 Linux 及自定义安装路径）
+    for cmd in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "chrome",
+        "msedge",
+    ):
+        found = shutil.which(cmd)
+        if found:
+            return found
     return None
 
 
@@ -66,16 +93,21 @@ def default_user_data_dir(browser_path: str) -> str:
     与 README 中说明的手动启动参数保持一致。
     """
     browser_name = Path(browser_path).stem.lower()
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    profile_folder = "Edge_CDP_Profile" if "edge" in browser_name else "Chrome_CDP_Profile"
+    vendor_folder = "Microsoft" if "edge" in browser_name else "Google"
 
-    if "edge" in browser_name:
-        profile = os.path.join(local_appdata, "Microsoft", "Edge_CDP_Profile")
-    else:
-        profile = os.path.join(local_appdata, "Google", "Chrome_CDP_Profile")
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        return os.path.join(local_appdata, vendor_folder, profile_folder)
 
-    if profile:
-        return profile
-    # 极端情况兜底：系统变量缺失时退回临时目录下的独立 profile
+    if sys.platform == "darwin":
+        return str(Path.home() / "Library" / "Application Support" / vendor_folder / profile_folder)
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        return os.path.join(xdg_config, f"ctrip_crawler_{profile_folder.lower()}")
+
+    # 极端情况兜底：系统变量缺失时退回临时目录下的独立 profile，避免在当前工作目录创建相对路径
     return os.path.join(tempfile.gettempdir(), "ctrip_crawler_cdp_profile")
 
 
@@ -86,6 +118,23 @@ def candidate_ports(port: int) -> list[int]:
         if p not in ports:
             ports.append(p)
     return ports
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    """安全结束子进程，优先 terminate，超时后强杀避免留下僵尸进程。"""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def ensure_cdp_browser(
@@ -149,18 +198,20 @@ def ensure_cdp_browser(
     )
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 轮询等待端口就绪
+    # 轮询等待端口就绪；若进程提前退出则立即失败，避免无谓等待 10s
     for _ in range(20):
         time.sleep(0.5)
         if is_cdp_active(bind_port):
             logger.info("Local CDP browser ready: http://127.0.0.1:%d", bind_port)
             return f"http://127.0.0.1:{bind_port}", proc
+        exit_code = proc.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"Browser exited prematurely (code {exit_code}) before CDP port {bind_port} became ready."
+            )
 
     # 启动失败时不要留下孤儿浏览器进程
-    try:
-        proc.terminate()
-    except Exception:
-        pass
+    _terminate_process(proc)
     raise RuntimeError(
         f"Timed out waiting for the CDP browser (port {bind_port} never became ready). "
         "Check for a firewall or antivirus blocker."

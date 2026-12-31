@@ -37,8 +37,16 @@ class TestPickBestSight:
 
     def test_prefers_candidate_with_reviews(self):
         candidates = [
-            {"name": "某某小院", "url": "https://you.ctrip.com/sight/a/1.html", "count": "暂无评论"},
-            {"name": "某某小院", "url": "https://you.ctrip.com/sight/b/2.html", "count": "88条评论"},
+            {
+                "name": "某某小院",
+                "url": "https://you.ctrip.com/sight/a/1.html",
+                "count": "暂无评论",
+            },
+            {
+                "name": "某某小院",
+                "url": "https://you.ctrip.com/sight/b/2.html",
+                "count": "88条评论",
+            },
         ]
         best = _pick_best_sight(candidates, "某某小院")
         assert best["url"].endswith("2.html")
@@ -46,8 +54,16 @@ class TestPickBestSight:
     def test_penalises_zero_reviews(self):
         with_reviews = _pick_best_sight(
             [
-                {"name": "无关景点", "url": "https://you.ctrip.com/sight/a/1.html", "count": "500条评论"},
-                {"name": "冷门小院", "url": "https://you.ctrip.com/sight/b/2.html", "count": "0条评论"},
+                {
+                    "name": "无关景点",
+                    "url": "https://you.ctrip.com/sight/a/1.html",
+                    "count": "500条评论",
+                },
+                {
+                    "name": "冷门小院",
+                    "url": "https://you.ctrip.com/sight/b/2.html",
+                    "count": "0条评论",
+                },
             ],
             "冷门小院",
         )
@@ -76,6 +92,9 @@ class TestIsSightUrl:
             "https://you.ctrip.com/thing/1.html",
             "https://mall.ctrip.com/sight/1/229.html",
             "https://example.com/sight/1/229.html",
+            "https://evil.com/?next=https://you.ctrip.com/sight/1/229.html",
+            "https://evil-you.ctrip.com/sight/1/229.html",
+            "javascript:void('you.ctrip.com/sight/')",
         ],
     )
     def test_rejects_non_sight_pages(self, url):
@@ -91,6 +110,17 @@ class TestNormalizeSpotList:
 
     def test_deduplicates_preserving_order(self):
         assert CtripSightCrawler.normalize_spot_list(["西湖", "故宫", "西湖"]) == ["西湖", "故宫"]
+
+
+class TestLoadSpotsFromFile:
+    def test_reads_gb18030_csv_and_deduplicates(self, tmp_path):
+        csv_path = tmp_path / "spots.csv"
+        csv_path.write_text("景点名称\n故宫\n西湖\n故宫\n  \n", encoding="gb18030")
+        assert CtripSightCrawler.load_spots_from_file(str(csv_path)) == ["故宫", "西湖"]
+
+    def test_missing_file_raises_not_found(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            CtripSightCrawler.load_spots_from_file(str(tmp_path / "missing.csv"))
 
 
 class TestSelectorArgs:

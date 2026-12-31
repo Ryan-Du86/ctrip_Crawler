@@ -4,7 +4,6 @@
 
 import json
 import logging
-import math
 import os
 import sqlite3
 
@@ -27,6 +26,8 @@ EXT_FORMAT_MAP = {
     ".sqlite": "sqlite",
     ".json": "json",
 }
+
+VALID_FORMATS = frozenset({"auto", "csv", "excel", "sqlite", "json", "all"})
 
 
 class DataExporter:
@@ -51,6 +52,13 @@ class DataExporter:
                           False（默认）会按内容去重后追加，避免重复运行产生重复行。
         :return: 成功导出的文件绝对路径列表
         """
+        format_lower = format_type.lower()
+        if format_lower not in VALID_FORMATS:
+            raise ValueError(
+                f"Unsupported export format: {format_type!r}. "
+                f"Expected one of: {', '.join(sorted(VALID_FORMATS))}."
+            )
+
         if not records:
             logger.warning("No data to export.")
             return []
@@ -67,7 +75,6 @@ class DataExporter:
 
         base_name, ext = os.path.splitext(output_path)
         ext = ext.lower()
-        format_lower = format_type.lower()
 
         # 自动推断格式（非 all 的各格式统一写到 base_name + 对应后缀）
         if format_lower == "auto":
@@ -83,7 +90,9 @@ class DataExporter:
 
         # 2. Excel（.xlsx 用 openpyxl；.xls 由 xlwt 直写，pandas 3 已移除该引擎）
         if format_lower in ("excel", "all"):
-            suffix = ".xlsx" if format_lower == "all" else (ext if ext in (".xlsx", ".xls") else ".xlsx")
+            suffix = (
+                ".xlsx" if format_lower == "all" else (ext if ext in (".xlsx", ".xls") else ".xlsx")
+            )
             excel_path = base_name + suffix
             DataExporter._write_excel(df, excel_path)
             exported_files.append(excel_path)
@@ -142,9 +151,9 @@ class DataExporter:
         # 数据行
         for row_idx, row in enumerate(df.itertuples(index=False, name=None), start=1):
             for col_idx, value in enumerate(row):
-                if value is None or (isinstance(value, float) and math.isnan(value)):
+                if pd.isna(value):
                     continue
-                if isinstance(value, bool):
+                if isinstance(value, (bool, np.bool_)):
                     sheet.write(row_idx, col_idx, "TRUE" if value else "FALSE")
                 elif isinstance(value, (int, float, np.integer, np.floating)):
                     sheet.write(row_idx, col_idx, value.item() if hasattr(value, "item") else value)
@@ -166,7 +175,7 @@ class DataExporter:
         写入 SQLite。
 
         默认（overwrite=False）时不会重复追加相同内容：若目标表已存在，
-        先按内容列做差集过滤，只插入新增记录，避免重复运行产生重复行。
+        先按内容列集合做差集过滤，只插入新增记录，避免重复运行产生重复行。
         """
         # sqlite3 的连接上下文管理器只负责提交/回滚事务，并不会关闭连接；
         # 这里额外用 try/finally 显式关闭，否则 .db 文件会一直被占用，
@@ -183,37 +192,73 @@ class DataExporter:
                     df.to_sql(table_name, conn, if_exists="append", index=False)
                     return
 
-                # 以目标表已有的列为准，缺失的列补空值，避免列数不一致导致写入失败
+                # 仅写入目标表与当前 DataFrame 共有的列，避免列不匹配导致写入失败
                 common_cols = [c for c in df.columns if c in existing]
                 if not common_cols:
                     df.to_sql(table_name, conn, if_exists="append", index=False)
                     return
 
-                to_insert = df[common_cols].copy()
-                old_rows = pd.read_sql_query(f'SELECT * FROM "{table_name}"', conn)[common_cols]
+                # 去重判定以非序号的内容列为准
+                content_cols = [c for c in common_cols if c != INDEX_COLUMN] or common_cols
+                content_indices = [common_cols.index(c) for c in content_cols]
+                index_pos = common_cols.index(INDEX_COLUMN) if INDEX_COLUMN in common_cols else None
 
-                if not old_rows.empty:
-                    # 去重判定以非序号的内容列为准
-                    content_cols = [c for c in common_cols if c != INDEX_COLUMN] or common_cols
-                    merged = pd.concat([old_rows, to_insert], ignore_index=True)
-                    deduped = merged.drop_duplicates(subset=content_cols)
-                    inserted = len(deduped) - len(old_rows)
-                    if inserted <= 0:
-                        logger.info(
-                            "Identical rows already exist in SQLite; nothing added (%s)", path
-                        )
-                        return
-                    to_insert = deduped.iloc[len(old_rows) :].copy()
-                    # 重新对新增行顺序编号，保持序号递增连续
-                    if INDEX_COLUMN in to_insert.columns:
-                        to_insert[INDEX_COLUMN] = range(
-                            len(old_rows) + 1, len(old_rows) + len(to_insert) + 1
-                        )
+                quoted_cols = ", ".join(_quote_ident(c) for c in common_cols)
+                quoted_table = _quote_ident(table_name)
+                existing_rows = conn.execute(f"SELECT {quoted_cols} FROM {quoted_table}").fetchall()
+
+                seen_keys: set[tuple] = set()
+                max_existing_idx = 0
+                for row in existing_rows:
+                    seen_keys.add(_row_dedup_key([row[i] for i in content_indices]))
+                    if index_pos is not None:
+                        idx_val = row[index_pos]
+                        if isinstance(idx_val, (int, float)) and not pd.isna(idx_val):
+                            max_existing_idx = max(max_existing_idx, int(idx_val))
+
+                keep_positions: list[int] = []
+                to_insert_source = df[common_cols]
+                for pos, row in enumerate(to_insert_source.itertuples(index=False, name=None)):
+                    key = _row_dedup_key([row[i] for i in content_indices])
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    keep_positions.append(pos)
+
+                if not keep_positions:
+                    logger.info("Identical rows already exist in SQLite; nothing added (%s)", path)
+                    return
+
+                to_insert = to_insert_source.iloc[keep_positions].copy()
+                # 重新对新增行顺序编号，保持序号递增连续
+                if INDEX_COLUMN in to_insert.columns:
+                    start_idx = max(max_existing_idx, len(existing_rows)) + 1
+                    to_insert[INDEX_COLUMN] = range(start_idx, start_idx + len(to_insert))
 
                 to_insert.to_sql(table_name, conn, if_exists="append", index=False)
                 logger.info("Inserted %d new row(s) into SQLite (%s)", len(to_insert), path)
         finally:
             conn.close()
+
+
+def _quote_ident(identifier: str) -> str:
+    """安全转义 SQLite 标识符（表名/列名）。"""
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _row_dedup_key(values: list[object]) -> tuple[object, ...]:
+    """将一行内容列归一化为可哈希的去重键。"""
+    key: list[object] = []
+    for value in values:
+        if pd.isna(value):
+            key.append(None)
+        elif isinstance(value, (bool, np.bool_)):
+            key.append(bool(value))
+        elif isinstance(value, (int, float, np.integer, np.floating)):
+            key.append(value.item() if hasattr(value, "item") else value)
+        else:
+            key.append(str(value))
+    return tuple(key)
 
 
 def _read_table_columns(conn: sqlite3.Connection, table_name: str) -> list[str]:
@@ -225,7 +270,7 @@ def _read_table_columns(conn: sqlite3.Connection, table_name: str) -> list[str]:
         )
         if cursor.fetchone() is None:
             return []
-        cursor = conn.execute(f'PRAGMA table_info("{table_name}")')
+        cursor = conn.execute(f"PRAGMA table_info({_quote_ident(table_name)})")
         return [row[1] for row in cursor.fetchall()]
     except sqlite3.Error:
         return []

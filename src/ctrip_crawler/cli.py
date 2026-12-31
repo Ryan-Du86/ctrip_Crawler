@@ -10,6 +10,20 @@ from .crawler import CtripSightCrawler
 from .logging_setup import setup_logging
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {parsed}")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {parsed}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构造参数解析器（单独抽出便于测试）。"""
     parser = argparse.ArgumentParser(
@@ -40,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pages",
         "-p",
-        type=int,
+        type=_positive_int,
         default=3,
         help="Maximum pages per attraction (10 reviews per page, default: 3)",
     )
@@ -97,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--login-wait",
-        type=int,
+        type=_non_negative_int,
         default=60,
         help="Seconds to wait for you to sign in (default: 60s, 0 = do not wait, crawl anonymously)",
     )

@@ -47,6 +47,7 @@ AUTH_COOKIE_NAMES = (
     "DUID",
     "login_uid",
 )
+AUTH_COOKIE_NAMES_LOWER = frozenset(name.lower() for name in AUTH_COOKIE_NAMES)
 
 # Page URLs used for sign-in checks and for the interactive sign-in flow.
 HOME_URL = "https://you.ctrip.com/"
@@ -133,6 +134,13 @@ QR_REFRESH_SELECTORS = (
     ".lg_qrcode_refresh",
 )
 
+# Containers that hold the rendered QR code card.
+QR_CONTAINER_SELECTORS = (
+    ".lg_loginbox_qrcode",
+    ".lg_loginbox_qrcode_wrapper",
+    '[data-testid="qrCodeBox"]',
+)
+
 
 @dataclass
 class LoginState:
@@ -174,16 +182,23 @@ async def check_cookies(context: BrowserContext) -> LoginState:
     )
 
 
-async def check_login_state(page: Page, settle_ms: int = 2500) -> LoginState:
+async def check_login_state(
+    page: Page,
+    settle_ms: int = 2500,
+    *,
+    cookie_state: LoginState | None = None,
+) -> LoginState:
     """
     Inspect the current browser session for a signed-in Ctrip account.
 
     :param page: the page whose context holds the session cookies
     :param settle_ms: how long to let the page header render before reading it
+    :param cookie_state: precomputed result of :func:`check_cookies`, if already checked
     :return: a :class:`LoginState` describing what was found
     """
     # 0. Fast path: an existing sign-in cookie means there is nothing to do.
-    cookie_state = await check_cookies(page.context)
+    if cookie_state is None:
+        cookie_state = await check_cookies(page.context)
     if cookie_state.is_logged_in:
         return cookie_state
 
@@ -197,10 +212,7 @@ async def check_login_state(page: Page, settle_ms: int = 2500) -> LoginState:
 
     # Let the header render so the account bar is present.
     if settle_ms > 0:
-        try:
-            await asyncio.sleep(settle_ms / 1000)
-        except Exception:
-            pass
+        await asyncio.sleep(settle_ms / 1000)
 
     # 2. The sign-in button is the authoritative "signed out" signal.
     if await has_logged_out_marker(page):
@@ -238,14 +250,19 @@ async def _safe_cookies(context: BrowserContext) -> list[dict]:
 
 def _is_auth_cookie(cookie: dict) -> bool:
     """Decide whether a cookie indicates an authenticated session."""
-    domain = (cookie.get("domain") or "").lower()
-    if not (domain.endswith("ctrip.com") or domain.endswith("trip.com")):
+    domain = (cookie.get("domain") or "").lower().lstrip(".")
+    if not (
+        domain == "ctrip.com"
+        or domain.endswith(".ctrip.com")
+        or domain == "trip.com"
+        or domain.endswith(".trip.com")
+    ):
         return False
     value = (cookie.get("value") or "").strip()
     if not value or value in ('""', "''", "deleted"):
         return False
     name = (cookie.get("name") or "").lower()
-    return name in {n.lower() for n in AUTH_COOKIE_NAMES}
+    return name in AUTH_COOKIE_NAMES_LOWER
 
 
 async def _detect_username(page: Page) -> str:
@@ -350,7 +367,8 @@ async def open_login_dialog(page: Page) -> bool:
                 return True
 
     # 5. Fallback: navigate directly to passport.ctrip.com with BackUrl.
-    target_back = page.url if ("ctrip.com" in (page.url or "") and "passport.ctrip.com" not in (page.url or "")) else HOME_URL
+    url = page.url or ""
+    target_back = url if ("ctrip.com" in url and "passport.ctrip.com" not in url) else HOME_URL
     passport_target = f"{PASSPORT_LOGIN_URL}?BackUrl={quote(target_back)}"
     logger.info("Navigating directly to Ctrip sign-in page: %s", passport_target)
     try:
@@ -399,7 +417,7 @@ async def select_qr_login_tab(page: Page) -> bool:
             pass
 
     # Check if the QR code is already visible
-    for qr_sel in (".lg_loginbox_qrcode", ".lg_loginbox_qrcode_wrapper", '[data-testid="qrCodeBox"]'):
+    for qr_sel in QR_CONTAINER_SELECTORS:
         try:
             loc = page.locator(qr_sel).first
             if await loc.count() and await loc.is_visible():
@@ -476,10 +494,21 @@ def _open_with_system_viewer(file_path: Path) -> None:
             os.startfile(str(file_path))
             logger.info("Opened QR code via Windows default image viewer.")
         elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(file_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(
+                ["open", str(file_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             logger.info("Opened QR code via macOS Preview.")
         else:
-            subprocess.Popen(["xdg-open", str(file_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                logger.info(
+                    "Headless environment detected (no DISPLAY/WAYLAND_DISPLAY); "
+                    "open %s manually to scan the QR code.",
+                    file_path,
+                )
+                return
+            subprocess.Popen(
+                ["xdg-open", str(file_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             logger.info("Opened QR code via default system viewer.")
     except Exception as exc:
         logger.warning("Could not launch default image viewer: %s", exc)
@@ -510,7 +539,9 @@ async def wait_for_login(
 
     while True:
         attempt += 1
-        state = await check_login_state(page, settle_ms=1000)
+        # Only allow a brief header render settle on the first check;
+        # subsequent polls already wait `poll_interval` between iterations.
+        state = await check_login_state(page, settle_ms=1000 if attempt == 1 else 0)
         if state.is_logged_in:
             logger.info("Sign-in detected after %d check(s): %s", attempt, state.detail)
             return state
@@ -600,7 +631,7 @@ async def ensure_login(
         )
         return cookie_state
 
-    state = await check_login_state(page)
+    state = await check_login_state(page, cookie_state=cookie_state)
 
     if state.is_logged_in:
         who = state.username or "existing session"

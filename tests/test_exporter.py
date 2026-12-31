@@ -67,7 +67,7 @@ def test_export_json_survives_numpy_scalars(tmp_path):
 
 def test_json_default_falls_back_to_str():
     assert _json_default(np.int64(7)) == 7
-    assert _json_default(object()) .startswith("<object")
+    assert _json_default(object()).startswith("<object")
 
 
 def test_export_csv_uses_utf8_bom(tmp_path):
@@ -143,3 +143,62 @@ def test_auto_format_infers_from_suffix(tmp_path):
 def test_auto_format_falls_back_to_csv(tmp_path):
     files = DataExporter.export(RECORDS, "auto.unknown", format_type="auto")
     assert files[0].endswith(".csv")
+
+
+def test_export_invalid_format_raises_value_error():
+    with pytest.raises(ValueError, match="Unsupported export format"):
+        DataExporter.export(RECORDS, "out.csv", format_type="xml")
+
+
+def test_export_sqlite_appends_new_rows_even_when_existing_table_has_duplicates(tmp_path):
+    """回归测试：已有表中含重复行时，新增记录不得被错误丢弃。"""
+    files = DataExporter.export(RECORDS, "dup_existing.db", format_type="sqlite")
+    path = Path(files[0])
+
+    # 手工写入一条重复行，模拟历史脏数据
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            conn.execute(
+                'INSERT INTO "ctrip_comments" ("序号", "景区名称", "用户名", "评分", "文本内容") '
+                "VALUES (3, '故宫', 'u1', '5分', '很好')"
+            )
+    finally:
+        conn.close()
+
+    extended = RECORDS + [
+        {"景区名称": "西湖", "用户名": "u3", "评分": "5分", "文本内容": "非常棒"},
+        {"景区名称": "西湖", "用户名": "u3", "评分": "5分", "文本内容": "非常棒"},
+    ]
+    DataExporter.export(extended, "dup_existing.db", format_type="sqlite")
+
+    rows = _read_table(path)
+    # 原有 3 行 + 仅 1 条去重后的新行 = 4 行，且新行序号递增连续
+    assert len(rows) == 4
+    assert rows[-1][0] == 4
+    assert rows[-1][1] == "西湖"
+
+
+def test_export_sqlite_handles_table_name_with_quote(tmp_path):
+    table = 'reviews_"v2"'
+    files = DataExporter.export(RECORDS, "quoted.db", format_type="sqlite", table_name=table)
+    DataExporter.export(RECORDS[:1], "quoted.db", format_type="sqlite", table_name=table)
+    quoted = '"' + table.replace('"', '""') + '"'
+    conn = sqlite3.connect(files[0])
+    try:
+        rows = conn.execute(f"SELECT * FROM {quoted}").fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+
+
+def test_export_legacy_xls_handles_na_bool_and_float(tmp_path):
+    records = [
+        {"景区名称": "故宫", "评分": np.float32("nan"), "推荐": True, "长度": np.int64(12)},
+        {"景区名称": "西湖", "评分": None, "推荐": False, "长度": 5},
+    ]
+    files = DataExporter.export(records, "legacy.xls", format_type="excel")
+    assert files[0].endswith(".xls")
+    df = pd.read_excel(files[0], engine="calamine")
+    assert len(df) == 2
+    assert list(df.columns)[0] == INDEX_COLUMN

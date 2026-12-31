@@ -15,18 +15,27 @@ import os
 import random
 import re
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import pandas as pd
 from playwright.async_api import Page, async_playwright
 
 from . import aliases
 from . import selectors as S
-from .browser_manager import ensure_cdp_browser
+from .browser_manager import _terminate_process, ensure_cdp_browser
 from .exporter import DataExporter
 from .login import LoginState, ensure_login, summarize
 
 logger = logging.getLogger(__name__)
+
+# 预编译常用正则，避免逐条点评/候选景点重复编译
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_IP_RE = re.compile(r"IP属地[：:]\s*([^\s]+)")
+_WS_RE = re.compile(r"\s+")
+_DIGITS_RE = re.compile(r"\d+")
+
+# 携程景点站点根 URL（用于补全搜索结果中的相对路径/协议相对路径）
+_BASE_SIGHT_URL = f"https://{S.SIGHT_URL_HOST}/"
 
 # 表格中可能作为「景点名单」的列名（小写比较）
 SPOT_COLUMN_CANDIDATES = (
@@ -109,8 +118,9 @@ class CtripSightCrawler:
         elif ext == ".csv":
             try:
                 df = pd.read_csv(file_path, encoding="utf-8-sig")
-            except Exception:
-                df = pd.read_csv(file_path, encoding="gbk")
+            except UnicodeDecodeError:
+                # gb18030 是 gbk / gb2312 的超集，兼容更多中文 Windows 导出文件
+                df = pd.read_csv(file_path, encoding="gb18030")
         else:
             raise ValueError(f"不支持的文件格式: {ext}，仅支持 .xlsx, .xls, .csv")
 
@@ -148,18 +158,22 @@ class CtripSightCrawler:
         """
         判断一个 URL 是否为携程景点详情页。
 
-        同时校验域名与路径特征，避免把携程的其它页面（商城、攻略等）
-        误当成景点点评页而抓不到数据。
+        解析 scheme / host / path，避免把查询参数中包含 ``you.ctrip.com/sight/``
+        的其它站点或携程商城/攻略页误当成景点点评页。
 
         :param url: 待校验的 URL
         :return: 是携程景点页时返回 True
         """
         if not url:
             return False
-        lowered = url.lower()
-        if S.SIGHT_URL_HOST not in lowered:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() not in ("http", "https"):
             return False
-        return S.SIGHT_URL_MARKER in lowered
+        hostname = (parsed.hostname or "").lower()
+        host = S.SIGHT_URL_HOST.lower()
+        if hostname != host and not hostname.endswith(f".{host}"):
+            return False
+        return S.SIGHT_URL_MARKER in parsed.path.lower()
 
     async def _resolve_spot_url(
         self,
@@ -177,6 +191,8 @@ class CtripSightCrawler:
         :param allow_alias: 是否允许使用别名映射表
         :return: (目标 URL, 景点名, 来源标记)；来源标记取值 alias / url / search / current
         """
+        spot_input = spot_input.strip()
+
         # 0. 优先检测：若当前标签页正好就是携程景点/点评页，直接复用当前页面！
         current_url = page.url or ""
         if self._is_sight_url(current_url):
@@ -189,7 +205,6 @@ class CtripSightCrawler:
                 name = page_title.split(S.TITLE_SUFFIX)[0].split("-")[0].split("_")[0].strip()
                 return current_url, name or spot_input or "Current attraction", "current"
 
-        spot_input = spot_input.strip()
         # 1. 优先查别名映射表
         alias_hit = aliases.find_alias(spot_input) if allow_alias else None
         if alias_hit:
@@ -214,9 +229,18 @@ class CtripSightCrawler:
                 data = await resp.json()
             except Exception:
                 return
-            for home_item in data.get("homeItems", []):
-                for card in home_item.get("items", []):
-                    u = card.get("url") or ""
+            if not isinstance(data, dict):
+                return
+            for home_item in data.get("homeItems") or []:
+                if not isinstance(home_item, dict):
+                    continue
+                for card in home_item.get("items") or []:
+                    if not isinstance(card, dict):
+                        continue
+                    raw_u = (card.get("url") or "").strip()
+                    if not raw_u:
+                        continue
+                    u = urljoin(_BASE_SIGHT_URL, raw_u)
                     if self._is_sight_url(u):
                         captured_sights.append(
                             {
@@ -250,14 +274,8 @@ class CtripSightCrawler:
             logger.info("Search matched: [%s] (%s) -> %s", best["name"], best["score"], best["url"])
             return best["url"], best["name"], "search"
 
-        # 兜底：DOM 中直接查找 a[href*="/sight/"]
-        links = await page.locator(S.SEARCH_SIGHT_LINK).all()
-        dom_sights = []
-        for link in links:
-            href = await link.get_attribute("href")
-            text = (await link.inner_text()).strip().replace("\n", " ")
-            if href and text and not href.startswith("javascript") and self._is_sight_url(href):
-                dom_sights.append({"name": text, "url": href})
+        # 兜底：DOM 中直接查找 a[href*="/sight/"]（优先单次 evaluate 批量提取）
+        dom_sights = await self._extract_dom_sights(page)
         if dom_sights:
             best = _pick_best_sight(dom_sights, spot_input)
             logger.info("Resolved from page cards: [%s] -> %s", best["name"], best["url"])
@@ -267,6 +285,33 @@ class CtripSightCrawler:
             f"Could not find a Ctrip review page for [{spot_input}]. "
             "Check that the attraction name is correct."
         )
+
+    async def _extract_dom_sights(self, page: Page) -> list[dict]:
+        """从搜索结果 DOM 中批量提取有效景点链接（减少 CDP 往返次数）。"""
+        raw_links: list[dict] = []
+        try:
+            raw_links = await page.evaluate(_DOM_SIGHTS_JS, S.SEARCH_SIGHT_LINK)
+        except Exception as exc:
+            logger.debug("Batch DOM sight link extraction failed (%s); using locators.", exc)
+            links = await page.locator(S.SEARCH_SIGHT_LINK).all()
+            for link in links:
+                try:
+                    href = await link.get_attribute("href")
+                    text = (await link.inner_text()).strip().replace("\n", " ")
+                    raw_links.append({"href": href or "", "text": text})
+                except Exception:
+                    continue
+
+        dom_sights: list[dict] = []
+        for entry in raw_links:
+            href = (entry.get("href") or "").strip()
+            text = (entry.get("text") or "").strip()
+            if not href or not text or href.lower().startswith("javascript:"):
+                continue
+            full_url = urljoin(_BASE_SIGHT_URL, href)
+            if self._is_sight_url(full_url):
+                dom_sights.append({"name": text, "url": full_url})
+        return dom_sights
 
     # ------------------------------------------------------------------
     # 点评抽取
@@ -282,9 +327,7 @@ class CtripSightCrawler:
         new_count = 0
 
         for row in rows:
-            content = (
-                (row.get("content") or "").replace("\r", " ").replace("\n", " ").strip()
-            )
+            content = (row.get("content") or "").replace("\r", " ").replace("\n", " ").strip()
             if not content:
                 continue
 
@@ -292,16 +335,16 @@ class CtripSightCrawler:
             time_raw = row.get("time") or ""
             publish_time, ip_location = "", ""
             if time_raw:
-                date_match = re.search(r"\d{4}-\d{2}-\d{2}", time_raw)
+                date_match = _DATE_RE.search(time_raw)
                 if date_match:
                     publish_time = date_match.group(0)
-                ip_match = re.search(r"IP属地[：:]\s*([^\s]+)", time_raw)
+                ip_match = _IP_RE.search(time_raw)
                 if ip_match:
                     ip_location = ip_match.group(1)
             score = row.get("score") or ""
 
             # 去重：对全文做哈希，避免前 25 字相同的两条点评被误判为重复
-            digest = hashlib.md5(content.encode("utf-8")).hexdigest()
+            digest = hashlib.md5(content.encode("utf-8"), usedforsecurity=False).hexdigest()
             unique_key = f"{spot_name}_{user_name}_{digest}"
             if unique_key in self.seen_keys:
                 continue
@@ -311,7 +354,8 @@ class CtripSightCrawler:
 
             record: dict[str, str] = {
                 "景区名称": spot_name,
-                "官方规范名称": (official_meta.get("officialName") if official_meta else "") or spot_name,
+                "官方规范名称": (official_meta.get("officialName") if official_meta else "")
+                or spot_name,
                 "官方分类与榜单": (official_meta.get("rankTag") if official_meta else "") or "",
                 "景区综合评分": (official_meta.get("score") if official_meta else "") or "",
                 "用户名": user_name,
@@ -476,24 +520,19 @@ class CtripSightCrawler:
                 logger.info("    Next-page button is disabled (no more reviews).")
                 break
 
-            first_text = ""
-            first_detail = page.locator(f"{S.COMMENT_ITEM} {S.COMMENT_DETAIL}").first
-            if await first_detail.count():
-                first_text = (await first_detail.inner_text()).strip()
+            first_text = await self._read_first_comment_text(page)
 
             await next_btn.scroll_into_view_if_needed()
             await next_btn.click()
 
-            # 等待刷新
+            # 等待刷新（单次 evaluate 读取首条点评，容忍翻页重渲染时的瞬态 DOM 抖动）
             refreshed = False
             for _ in range(20):
                 await asyncio.sleep(0.5)
-                new_detail = page.locator(f"{S.COMMENT_ITEM} {S.COMMENT_DETAIL}").first
-                if await new_detail.count():
-                    cur_text = (await new_detail.inner_text()).strip()
-                    if cur_text and cur_text != first_text:
-                        refreshed = True
-                        break
+                cur_text = await self._read_first_comment_text(page)
+                if cur_text and cur_text != first_text:
+                    refreshed = True
+                    break
 
             if not refreshed:
                 await asyncio.sleep(2)
@@ -501,6 +540,18 @@ class CtripSightCrawler:
             await asyncio.sleep(random.uniform(1.5, 3.0))
 
         return len(self.records) - spot_start_count
+
+    @staticmethod
+    async def _read_first_comment_text(page: Page) -> str:
+        """读取当前页首条点评正文，用于翻页后判断列表是否已刷新。"""
+        try:
+            text = await page.evaluate(
+                _FIRST_COMMENT_JS,
+                f"{S.COMMENT_ITEM} {S.COMMENT_DETAIL}",
+            )
+            return str(text).strip() if text else ""
+        except Exception:
+            return ""
 
     # ------------------------------------------------------------------
     # 主流程
@@ -667,10 +718,8 @@ class CtripSightCrawler:
         if self._browser_proc is None:
             return
         try:
-            self._browser_proc.terminate()
+            _terminate_process(self._browser_proc)
             logger.info("Terminated the browser process started by this run.")
-        except Exception:
-            pass
         finally:
             self._browser_proc = None
 
@@ -823,6 +872,25 @@ def _dom_selector_args() -> dict:
     }
 
 
+# 搜索结果页 DOM 兜底链接批量抽取脚本（单次往返提取 href + text）。
+_DOM_SIGHTS_JS = """
+(selector) => {
+  return Array.from(document.querySelectorAll(selector)).map((link) => ({
+    href: link.getAttribute('href') || '',
+    text: (link.innerText || link.textContent || '').replace(/\\n+/g, ' ').trim(),
+  }));
+}
+"""
+
+# 翻页后读取首条点评正文的轻量脚本。
+_FIRST_COMMENT_JS = """
+(selector) => {
+  const el = document.querySelector(selector);
+  return el ? (el.innerText || el.textContent || '').trim() : '';
+}
+"""
+
+
 def _pick_best_sight(candidates: list[dict], query: str) -> dict:
     """
     从搜索结果中挑出与查询词最相关且具有真实游客点评的官方景点。
@@ -856,7 +924,7 @@ def _pick_best_sight(candidates: list[dict], query: str) -> dict:
         # 真实评论活跃度加权：真实有评论加 25 分，暂无评论扣 35 分
         if "暂无评论" in count_text or count_text == "0条评论":
             score -= 35.0
-        elif count_text and re.search(r"\d+", count_text):
+        elif count_text and _DIGITS_RE.search(count_text):
             score += 25.0
 
         if cand.get("score"):
@@ -872,4 +940,4 @@ def _pick_best_sight(candidates: list[dict], query: str) -> dict:
 
 def _normalize(text: str) -> str:
     """归一化文本用于比较：去空白、转小写。"""
-    return re.sub(r"\s+", "", (text or "")).lower()
+    return _WS_RE.sub("", text or "").lower()

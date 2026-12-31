@@ -61,9 +61,7 @@ class TestExportAlwaysRuns:
             crawler.records.append({"景区名称": "西湖", "文本内容": "好"})
 
         monkeypatch.setattr(crawler, "_run_crawl", _ok)
-        monkeypatch.setattr(
-            crawler, "_export", lambda o, f: exported.update(called=True, output=o)
-        )
+        monkeypatch.setattr(crawler, "_export", lambda o, f: exported.update(called=True, output=o))
 
         asyncio.run(crawler.run(["西湖"], output_file=str(tmp_path / "out.xlsx")))
 
